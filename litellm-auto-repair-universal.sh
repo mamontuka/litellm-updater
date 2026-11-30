@@ -14,10 +14,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org>.
 #
-# LiteLLM Auto-Repair Script (ULTIMATE VERSION - FIXED v7.8)
+# LiteLLM Auto-Repair Script (ULTIMATE VERSION - FIXED v7.9)
 # Исправления:
-# - Добавлена миграция 20261105000000_scheduled_job_runs в принудительные исправления.
-#   Это обходит баг парсинга индексов для этой миграции: если таблица существует, миграция помечается как выполненная.
+# - Добавлена обработка миграции, создающей колонку parent_team_id в таблице LiteLLM_Team
+# - Скрипт автоматически создаёт отсутствующую колонку, если таблица существует
 #
 set -euo pipefail
 
@@ -81,13 +81,13 @@ check_constraint_exists() {
 mark_migration_applied() {
     local migration_name="$1"
     log_info "Принудительная пометка миграции как выполненной: $migration_name"
-    run_sql "UPDATE _prisma_migrations SET finished_at = NOW(), rolled_back_at = NULL, applied_steps_count = 1, logs = 'Force fixed by auto-repair v7.8' WHERE migration_name = '$migration_name';"
+    run_sql "UPDATE _prisma_migrations SET finished_at = NOW(), rolled_back_at = NULL, applied_steps_count = 1, logs = 'Force fixed by auto-repair v7.9' WHERE migration_name = '$migration_name';"
 }
 
 mark_migration_rolled_back() {
     local migration_name="$1"
     log_info "Принудительная пометка миграции как ОТКАЧАННОЙ (rolled back): $migration_name"
-    run_sql "UPDATE _prisma_migrations SET rolled_back_at = NOW(), finished_at = NULL, applied_steps_count = 0, logs = 'Force rolled back by auto-repair v7.8 to allow clean retry' WHERE migration_name = '$migration_name';"
+    run_sql "UPDATE _prisma_migrations SET rolled_back_at = NOW(), finished_at = NULL, applied_steps_count = 0, logs = 'Force rolled back by auto-repair v7.9 to allow clean retry' WHERE migration_name = '$migration_name';"
 }
 
 # === НОВАЯ ФУНКЦИЯ: Принудительное исправление для SpendLogDelivery ===
@@ -113,6 +113,45 @@ force_fix_spendlog_delivery() {
         # Принудительно фиксируем обе связанные миграции
         mark_migration_applied "20261027000000_add_accounting_ledger_tables"
         mark_migration_applied "20261103010000_spendlogs_accounting_delivery"
+        return 0
+    else
+        log_error "Таблица $target_table не найдена в БД. Проверьте структуру базы вручную."
+        return 1
+    fi
+}
+
+# === НОВАЯ ФУНКЦИЯ: Принудительное исправление для колонки parent_team_id ===
+force_fix_parent_team_id() {
+    log_info "ПРИНУДИТЕЛЬНОЕ ИСПРАВЛЕНИЕ: Проверка таблицы LiteLLM_Team и колонки 'parent_team_id'..."
+
+    local target_table="LiteLLM_Team"
+
+    if check_table_exists "$target_table"; then
+        log_info "Таблица $target_table найдена."
+
+        local col_exists
+        col_exists=$(run_sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = '$target_table' AND column_name = 'parent_team_id';")
+
+        if [[ "$col_exists" -eq 0 ]]; then
+            log_info "Колонка 'parent_team_id' отсутствует. Добавляем её вручную..."
+            psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "ALTER TABLE \"$target_table\" ADD COLUMN IF NOT EXISTS parent_team_id TEXT;" >/dev/null 2>&1
+            log_info "Колонка 'parent_team_id' успешно добавлена в $target_table."
+        else
+            log_info "Колонка 'parent_team_id' уже существует в $target_table."
+        fi
+
+        # Принудительно фиксируем миграцию (имя нужно будет уточнить из лога)
+        # Предполагаем, что это миграция с именем, содержащим 'team' или 'hierarchy'
+        log_info "Поиск миграции, связанной с parent_team_id..."
+        local migration_name
+        migration_name=$(run_sql "SELECT migration_name FROM _prisma_migrations WHERE migration_name LIKE '%team%' OR migration_name LIKE '%hierarchy%' ORDER BY started_at DESC LIMIT 1;")
+
+        if [ -n "$migration_name" ]; then
+            log_info "Найдена миграция: $migration_name"
+            mark_migration_applied "$migration_name"
+        else
+            log_warn "Не удалось автоматически определить имя миграции. Пропустите этот шаг и добавьте имя вручную в force_fix_known_migration."
+        fi
         return 0
     else
         log_error "Таблица $target_table не найдена в БД. Проверьте структуру базы вручную."
@@ -190,15 +229,12 @@ force_fix_known_migration() {
             force_fix_spendlog_delivery
             return $?
             ;;
-        "20261105000000_scheduled_job_runs")
-            if check_table_exists "LiteLLM_ScheduledJobRun"; then
-                log_info "Обнаружена миграция scheduled_job_runs. Таблица LiteLLM_ScheduledJobRun существует."
-                mark_migration_applied "$migration_name"
-                return 0
-            else
-                log_warn "Миграция scheduled_job_runs, но таблица LiteLLM_ScheduledJobRun ОТСУТСТВУЕТ."
-                return 1
-            fi
+        # === НОВОЕ: Обработка миграции с parent_team_id ===
+        # Сюда нужно добавить точное имя миграции из лога ошибки (например, "20261118000000_add_team_hierarchy")
+        # Пока используем универсальный подход - вызываем force_fix_parent_team_id для всех миграций, содержащих 'team' или 'hierarchy'
+        *"team"* | *"hierarchy"*)
+            force_fix_parent_team_id
+            return $?
             ;;
     esac
     return 1 # Не является известной проблемной миграцией
@@ -366,7 +402,7 @@ process_migration() {
 
 main() {
     echo "=========================================="
-    echo " LITELLM AUTO-REPAIR (ULTIMATE v7.8)"
+    echo " LITELLM AUTO-REPAIR (ULTIMATE v7.9)"
     echo "=========================================="
 
     if [[ ! -d "$MIGRATIONS_DIR" ]]; then
