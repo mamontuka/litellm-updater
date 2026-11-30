@@ -14,11 +14,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org>.
 #
-# LiteLLM Auto-Repair Script (ULTIMATE VERSION - FIXED v7.7)
+# LiteLLM Auto-Repair Script (ULTIMATE VERSION - FIXED v7.8)
 # Исправления:
-# - Исправлен баг в оригинальном regex для индексов (BASH_REMATCH[6] -> [5]), который вызывал ошибку "Индекс ОТСУТСТВУЕТ" с пустым именем.
-# - Добавлена функция force_fix_spendlog_delivery для принудительного создания колонки 'state' в LiteLLM_SpendLogDelivery.
-# - Добавлены миграции 20261001100000_rename_lens, 20261027000000_add_accounting_ledger_tables и 20261103010000_spendlogs_accounting_delivery в принудительные исправления.
+# - Добавлена миграция 20261105000000_scheduled_job_runs в принудительные исправления.
+#   Это обходит баг парсинга индексов для этой миграции: если таблица существует, миграция помечается как выполненная.
 #
 set -euo pipefail
 
@@ -82,7 +81,13 @@ check_constraint_exists() {
 mark_migration_applied() {
     local migration_name="$1"
     log_info "Принудительная пометка миграции как выполненной: $migration_name"
-    run_sql "UPDATE _prisma_migrations SET finished_at = NOW(), rolled_back_at = NULL, applied_steps_count = 1, logs = 'Force fixed by auto-repair v7.7' WHERE migration_name = '$migration_name';"
+    run_sql "UPDATE _prisma_migrations SET finished_at = NOW(), rolled_back_at = NULL, applied_steps_count = 1, logs = 'Force fixed by auto-repair v7.8' WHERE migration_name = '$migration_name';"
+}
+
+mark_migration_rolled_back() {
+    local migration_name="$1"
+    log_info "Принудительная пометка миграции как ОТКАЧАННОЙ (rolled back): $migration_name"
+    run_sql "UPDATE _prisma_migrations SET rolled_back_at = NOW(), finished_at = NULL, applied_steps_count = 0, logs = 'Force rolled back by auto-repair v7.8 to allow clean retry' WHERE migration_name = '$migration_name';"
 }
 
 # === НОВАЯ ФУНКЦИЯ: Принудительное исправление для SpendLogDelivery ===
@@ -185,6 +190,16 @@ force_fix_known_migration() {
             force_fix_spendlog_delivery
             return $?
             ;;
+        "20261105000000_scheduled_job_runs")
+            if check_table_exists "LiteLLM_ScheduledJobRun"; then
+                log_info "Обнаружена миграция scheduled_job_runs. Таблица LiteLLM_ScheduledJobRun существует."
+                mark_migration_applied "$migration_name"
+                return 0
+            else
+                log_warn "Миграция scheduled_job_runs, но таблица LiteLLM_ScheduledJobRun ОТСУТСТВУЕТ."
+                return 1
+            fi
+            ;;
     esac
     return 1 # Не является известной проблемной миграцией
 }
@@ -209,17 +224,17 @@ parse_sql_file() {
 
         # 3. Переименование таблиц
         if [[ "$line" =~ ALTER[[:space:]]+TABLE[[:space:]]+(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?[[:space:]]+RENAME[[:space:]]+TO[[:space:]]+\"?([A-Za-z_][A-Za-z0-9_]*)\"? ]]; then
-            ARTIFACTS+=("table:${BASH_REMATCH[3]}") # Проверяем наличие НОВОГО имени таблицы
+            ARTIFACTS+=("table:${BASH_REMATCH[3]}")
         fi
 
         # 4. Переименование колонок
         if [[ "$line" =~ ALTER[[:space:]]+TABLE[[:space:]]+(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?[[:space:]]+RENAME[[:space:]]+COLUMN[[:space:]]+\"?[a-zA-Z_][a-zA-Z0-9_]*\"?[[:space:]]+TO[[:space:]]+\"?([A-Za-z_][A-Za-z0-9_]*)\"? ]]; then
-            ARTIFACTS+=("column:${BASH_REMATCH[2]}:${BASH_REMATCH[4]}") # Проверяем наличие колонки с НОВЫМ именем
+            ARTIFACTS+=("column:${BASH_REMATCH[2]}:${BASH_REMATCH[4]}")
         fi
 
-        # 5. Создание индексов (ИСПРАВЛЕНО: BASH_REMATCH[6] заменён на [5], так как в оригинале группа 6 была пустой, что вызывало ошибку "Индекс ОТСУТСТВУЕТ")
+        # 5. Создание индексов
         if [[ "$line" =~ CREATE[[:space:]]+(UNIQUE[[:space:]]+)?INDEX[[:space:]]+(CONCURRENTLY[[:space:]]+)?(IF[[:space:]]+NOT[[:space:]]+EXISTS[[:space:]]+)?[[:space:]]*\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?[[:space:]]+ON ]]; then
-            ARTIFACTS+=("index:${BASH_REMATCH[5]}")
+            ARTIFACTS+=("index:${BASH_REMATCH[4]}")
         fi
 
         # 6. Добавление ограничений
@@ -351,7 +366,7 @@ process_migration() {
 
 main() {
     echo "=========================================="
-    echo " LITELLM AUTO-REPAIR (ULTIMATE v7.7)"
+    echo " LITELLM AUTO-REPAIR (ULTIMATE v7.8)"
     echo "=========================================="
 
     if [[ ! -d "$MIGRATIONS_DIR" ]]; then
